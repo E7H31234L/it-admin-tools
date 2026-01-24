@@ -1,27 +1,93 @@
-#This script was written for an enterprise environment using static IP's and saved into an excel spreadsheet. It invokes a webrequest to the printer web admin page and then parses the HTML data to pull the necessary info (printer make model and driver) and then use the info to install the range of printers.
+#================================================================================
+# Script: Install-Printers.ps1
+# Purpose: Automated printer installation using Excel inventory and web scraping
+# Author: IT Admin Tools
+# Version: 2.0
+# Date: 2024-01-24
+# Usage: .\Install-Printers.ps1
+# Dependencies: ImportExcel module, printer-config.ps1
+# Security Notes: Requires admin privileges for printer installation
+#================================================================================
 
 # Set Execution Policy
-Set-ExecutionPolicy -ExecutionPolicy Unrestricted -Scope CurrentUser -Force
+Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser -Force
 
-# Define logging path in the current user's home directory
-$logPath = Join-Path $HOME -ChildPath "printerInstall_log.txt"
-# Start transcript to log the entire PowerShell session
+# Import configuration
+$ConfigPath = Join-Path $PSScriptRoot "printer-config.ps1"
+if (Test-Path $ConfigPath) {
+    . $ConfigPath
+} else {
+    Write-Warning "Configuration file not found. Using default values."
+    $LogBasePath = "C:\Logs\IT-Admin-Tools"
+    $DefaultWorkbookPath = "\\fileserver\IT\Printers\PrinterInventory.xlsx"
+    $RefPoolSheetName = "RefPool"
+    $PrintDriverMapSheetName = "PrintDriverMap"
+}
+
+# Create log directory if it doesn't exist
+if (!(Test-Path $LogBasePath)) {
+    New-Item -ItemType Directory -Path $LogBasePath -Force | Out-Null
+}
+
+# Define logging path with timestamp
+$timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
+$logPath = Join-Path $LogBasePath "PrinterInstall_$timestamp.txt"
 Start-Transcript -Path $logPath
 
-# Path to the Excel workbook
-$workbookPath = Read-Host "Enter path to excel workbook: C:\Users\Public\Workbook.xlsx, \\server\share\workbook.xlsx" 
-Write-Output "User input: $workbookpath" | Out-File -Append -FilePath $logPath
+# Input validation functions
+function Test-ValidIPAddress {
+    param([string]$IP)
+    $pattern = '^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$'
+    return $IP -match $pattern
+}
 
-# Worksheet names in the Excel workbook
-$refPoolSheet = "RefPool"
-$printDriverMapSheet = "PrintDriverMap"
+function Test-ValidFilePath {
+    param([string]$Path)
+    try {
+        Test-Path $Path -PathType Leaf
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
 
-# Import ImportExcel module
-Import-Module ImportExcel
+# Path to the Excel workbook with default and validation
+$defaultPath = $DefaultWorkbookPath
+$workbookPath = Read-Host "Enter path to Excel workbook [$defaultPath]"
+if ([string]::IsNullOrWhiteSpace($workbookPath)) {
+    $workbookPath = $defaultPath
+}
 
-# Read RefPool and PrintDriverMap from Excel
-$refPool = Import-Excel -Path $workbookPath -WorksheetName $refPoolSheet
-$printDriverMap = Import-Excel -Path $workbookPath -WorksheetName $printDriverMapSheet
+if (!(Test-ValidFilePath $workbookPath)) {
+    Write-Error "Invalid workbook path: $workbookPath"
+    Stop-Transcript
+    exit 1
+}
+
+Write-Output "Using workbook: $workbookPath" | Out-File -Append -FilePath $logPath
+
+# Import ImportExcel module with error handling
+try {
+    Import-Module ImportExcel -ErrorAction Stop
+}
+catch {
+    Write-Error "Failed to import ImportExcel module. Please install it with: Install-Module -Name ImportExcel"
+    Stop-Transcript
+    exit 1
+}
+
+# Read RefPool and PrintDriverMap from Excel with error handling
+try {
+    $refPool = Import-Excel -Path $workbookPath -WorksheetName $RefPoolSheetName -ErrorAction Stop
+    $printDriverMap = Import-Excel -Path $workbookPath -WorksheetName $PrintDriverMapSheetName -ErrorAction Stop
+    Write-Host "Successfully loaded Excel data from workbook."
+}
+catch {
+    Write-Error "Failed to load Excel data. Error: $($_.Exception.Message)"
+    Stop-Transcript
+    exit 1
+}
 
 # Define regular expression patterns for HTML elements (Printer Names)
 $TR_TB_ELEMENT = '<tr>\s*<td>Name:<\/td>\s*<td>(.*?)<\/td>\s*<\/tr>'
@@ -32,47 +98,88 @@ $TITLE_ELEMENT = '<title>(.*?)<\/title>'
 Write-Host "Here's a list of printers that are currently installed!"
 Get-Printer | Select-Object Name, PortName, DriverName | Format-Table -AutoSize
 
-# Prompt user for IPs
-$printerIPs = @(Read-Host "Enter printer IPs (separated by commas)").Split(',')
-# Log user input
-Write-Output "User input: $printerIPs" | Out-File -Append -FilePath $logPath
-
-# Adds SSL/TLS cert exception
-Add-Type @"
-    using System.Net;
-    using System.Security.Cryptography.X509Certificates;
-    public class TrustAllCertsPolicy : ICertificatePolicy {
-        public bool CheckValidationResult(
-            ServicePoint srvPoint, X509Certificate certificate,
-            WebRequest request, int certificateProblem) {
-            return true;
+# Prompt user for IPs with validation
+do {
+    $inputIPs = Read-Host "Enter printer IPs (separated by commas)"
+    $printerIPs = @($inputIPs.Split(',').ForEach({$_.Trim()}))
+    
+    $invalidIPs = @()
+    foreach ($ip in $printerIPs) {
+        if (!(Test-ValidIPAddress $ip)) {
+            $invalidIPs += $ip
         }
     }
-"@
-[System.Net.ServicePointManager]::CertificatePolicy = New-Object TrustAllCertsPolicy
+    
+    if ($invalidIPs.Count -gt 0) {
+        Write-Error "Invalid IP addresses detected: $($invalidIPs -join ', ')"
+        Write-Host "Please enter valid IPv4 addresses."
+    }
+} until ($invalidIPs.Count -eq 0)
 
-# Process printers based on IPs
-$outputArray = foreach ($ip in $printerIPs) {
-    $url = "https://$ip"
-    $webRequest = Invoke-WebRequest -Uri $url -ErrorAction SilentlyContinue
+Write-Output "User input IPs: $($printerIPs -join ', ')" | Out-File -Append -FilePath $logPath
 
-    # If the initial request fails, try additional paths
-    if (!$webRequest) {
-        # Additional paths to try
-        $additionalPaths = @("/main.html", "/printer.html")
-
-        foreach ($path in $additionalPaths) {
-            $urlWithAdditionalPath = "https://$ip$path"
-            $webRequest = Invoke-WebRequest -Uri $urlWithAdditionalPath -ErrorAction SilentlyContinue
-
-            if ($webRequest) {
-                break  # Break if successful
+# SSL/TLS certificate handling with security consideration
+if ($AllowSSLCertBypass) {
+    Write-Warning "SSL certificate verification is disabled for printer communication."
+    Add-Type @"
+        using System.Net;
+        using System.Security.Cryptography.X509Certificates;
+        public class TrustAllCertsPolicy : ICertificatePolicy {
+            public bool CheckValidationResult(
+                ServicePoint srvPoint, X509Certificate certificate,
+                WebRequest request, int certificateProblem) {
+                return true;
             }
         }
+"@
+    [System.Net.ServicePointManager]::CertificatePolicy = New-Object TrustAllCertsPolicy
+}
+
+# Process printers based on IPs with enhanced error handling
+$outputArray = foreach ($ip in $printerIPs) {
+    Write-Host "Processing printer at IP: $ip"
+    $webRequest = $null
+    $attempts = 0
+    
+    while ($attempts -lt $RetryAttempts -and !$webRequest) {
+        try {
+            $url = "https://$ip"
+            $webRequest = Invoke-WebRequest -Uri $url -TimeoutSec $TimeoutSeconds -ErrorAction Stop
+            
+            if ($webRequest) {
+                Write-Host "Successfully connected to printer at $ip"
+            }
+        }
+        catch {
+            Write-Warning "Attempt $($attempts + 1) failed for $ip`: $($_.Exception.Message)"
+            
+            # If the initial request fails, try additional paths
+            $additionalPaths = @("/main.html", "/printer.html", "/admin.html")
+            
+            foreach ($path in $additionalPaths) {
+                try {
+                    $urlWithAdditionalPath = "https://$ip$path"
+                    $webRequest = Invoke-WebRequest -Uri $urlWithAdditionalPath -TimeoutSec $TimeoutSeconds -ErrorAction Stop
+                    
+                    if ($webRequest) {
+                        Write-Host "Successfully connected to printer at $ip$path"
+                        break
+                    }
+                }
+                catch {
+                    Write-Warning "Failed to connect to $urlWithAdditionalPath`: $($_.Exception.Message)"
+                }
+            }
+        }
+        
+        $attempts++
+        if ($attempts -lt $RetryAttempts -and !$webRequest) {
+            Start-Sleep -Seconds 2
+        }
     }
 
     if (!$webRequest) {
-        Write-Host "Unable to reach printer at IP $ip. Tried paths: $($additionalPaths -join ', '). Skipping."
+        Write-Error "Unable to reach printer at IP $ip after $RetryAttempts attempts. Skipping."
         continue
     }
 
@@ -115,10 +222,27 @@ foreach ($printerInfo in $outputArray) {
     # Combine DisplayName and RoomNumber for the new printer name
     $newPrinterName = "$displayName $roomNumber"
 
-    pnputil /add-driver $driverPath 
-    add-printerdriver -Name $driverName -infpath $driverPath -ErrorAction SilentlyContinue
-    add-printerport -name $printerInfo.IP -PrinterHostAddress $printerInfo.IP -ErrorAction SilentlyContinue
-    add-printer -drivername $driverName -name $newPrinterName -portname $printerInfo.IP -ErrorAction SilentlyContinue
+    try {
+        Write-Host "Installing driver: $driverName"
+        $driverResult = pnputil /add-driver $driverPath
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Driver installation returned non-zero exit code: $LASTEXITCODE"
+        }
+        
+        Write-Host "Adding printer driver: $driverName"
+        Add-PrinterDriver -Name $driverName -ErrorAction Stop
+        
+        Write-Host "Creating printer port: $($printerInfo.IP)"
+        Add-PrinterPort -name $printerInfo.IP -PrinterHostAddress $printerInfo.IP -ErrorAction Stop
+        
+        Write-Host "Installing printer: $newPrinterName"
+        Add-Printer -drivername $driverName -name $newPrinterName -portname $printerInfo.IP -ErrorAction Stop
+        
+        Write-Host "Successfully installed printer: $newPrinterName"
+    }
+    catch {
+        Write-Error "Failed to install printer $newPrinterName. Error: $($_.Exception.Message)"
+    }
 }
 
 # Display the updated list of installed printers
@@ -133,24 +257,37 @@ if ($uninstallChoice -eq 'Y' -or $uninstallChoice -eq 'y') {
     $printersToUninstall = @(Read-Host "Enter printer IPs to uninstall (separated by commas)").Split(',')
 
     foreach ($ip in $printersToUninstall) {
+        $ip = $ip.Trim()
+        
+        if (!(Test-ValidIPAddress $ip)) {
+            Write-Warning "Invalid IP address for uninstallation: $ip. Skipping."
+            continue
+        }
+        
         # Get the current printer name and port based on the provided IP
         $printer = Get-Printer | Where-Object { $_.PortName -eq $ip }
 
         if ($null -ne $printer) {
             $printerName = $printer.Name
             $portName = $printer.PortName
-            Start-Sleep -Seconds 8
-
-            # PowerShell syntax for uninstallation
-            Remove-Printer -Name $printerName -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 8
-            Remove-PrinterPort -Name $portName -ErrorAction SilentlyContinue
-            Start-sleep -Seconds 8
-
-            Write-Host "Printer $printerName and its port $portName uninstalled."
+            
+            try {
+                Write-Host "Removing printer: $printerName"
+                Remove-Printer -Name $printerName -ErrorAction Stop
+                Start-Sleep -Seconds $InstallationDelaySeconds
+                
+                Write-Host "Removing printer port: $portName"
+                Remove-PrinterPort -Name $portName -ErrorAction Stop
+                Start-Sleep -Seconds $InstallationDelaySeconds
+                
+                Write-Host "Successfully uninstalled printer $printerName and its port $portName."
+            }
+            catch {
+                Write-Error "Failed to uninstall printer $printerName. Error: $($_.Exception.Message)"
+            }
         }
         else {
-            Write-Host "No printer found for IP $ip. Skipping uninstallation."
+            Write-Warning "No printer found for IP $ip. Skipping uninstallation."
         }
     }
 }

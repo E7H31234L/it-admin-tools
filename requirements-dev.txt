@@ -1,0 +1,26 @@
+# Development dependencies for IT-Admin-Tools
+
+# Pre-commit hooks (for local development)
+pre-commit>=3.0.0
+
+# Security scanning
+safety>=2.0.0
+bandit>=1.7.0
+
+# Code quality
+flake8>=6.0.0
+black>=22.0.0
+isort>=5.10.0
+
+# Documentation
+sphinx>=5.0.0
+sphinx-rtd-theme>=1.2.0
+
+# Testing (if Python scripts are added)
+pytest>=7.0.0
+pytest-cov>=4.0.0
+
+# PowerShell dependencies (for Windows development)
+# Note: These should be installed via PowerShell Gallery
+# Install-Module -Name ImportExcel
+# Install-Module -Name PSScriptAnalyzer
