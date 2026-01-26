@@ -2,6 +2,8 @@
 
 A comprehensive collection of automation scripts for IT administration, desktop support, and system management tasks. This repository includes both Bash and PowerShell scripts designed to streamline common administrative workflows.
 
+Project Board: https://github.com/users/E7H31234L/projects/4
+
 ## 📁 Repository Structure
 
 ```
